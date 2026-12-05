@@ -29,12 +29,36 @@ ext_targets_effective() { # -> the EXT_TARGETS lines this run may use
   if [ -n "${FIREBASE_SA:-}" ] && [ -n "${SEAL_KEY:-}" ] && command -v node >/dev/null 2>&1 && [ -f tools/tg_bots.mjs ]; then
     tgl="$(node tools/tg_bots.mjs 2>/dev/null || true)"
   fi
-  if [ -n "$tgl" ]; then
-    printf '%s\n' "$tgl"
-    printf '%s\n' "${EXT_EXTRA:-}" | grep -v '^telegram|' || true
-  else
-    [ -n "${EXT_EXTRA:-}" ] && printf '%s\n' "$EXT_EXTRA"
-  fi
+  # every telegram bot source is merged: the secrets (TG_BOT_TOKEN, _2, _3 in EXT_EXTRA) first, so bot 0 stays the
+  # original one, then the bots listed in the app's tab. Deduped by bot id (the part of a token before ':'); rows
+  # that post into the same chat become one target so every bot works in parallel on every film.
+  EXTRA_TG="$(printf '%s\n' "${EXT_EXTRA:-}" | grep '^telegram|' || true)" APP_TG="$tgl" python3 - <<'PYEOF'
+import os
+def parse(txt):
+    out = []
+    for ln in txt.splitlines():
+        f = ln.split('|')
+        if len(f) >= 4 and f[0] == 'telegram':
+            toks = [t.strip().strip('"') for t in f[2].strip('[]').split(',') if t.strip().strip('"')]
+            out.append((f[1], toks, f[3].strip()))
+    return out
+chats, order = {}, []
+for name, toks, chat in parse(os.environ.get('EXTRA_TG', '')) + parse(os.environ.get('APP_TG', '')):
+    if not chat:
+        continue
+    g = chats.setdefault(chat, [name, [], set()])
+    if chat not in order:
+        order.append(chat)
+    for t in toks:
+        bid = t.split(':')[0]
+        if bid not in g[2]:
+            g[2].add(bid); g[1].append(t)
+for chat in order:
+    n, toks, _ = chats[chat]
+    if toks:
+        print('telegram|%s|%s|%s' % (n, ','.join(toks), chat))
+PYEOF
+  [ -n "${EXT_EXTRA:-}" ] && printf '%s\n' "$EXT_EXTRA" | grep -v '^telegram|' | grep -v '^$' || true
   return 0
 }
 
@@ -357,7 +381,7 @@ PY
       mkdir -p "$tmpd/r"
       # N concurrent upload streams (TG_STREAMS, default 4) even with one bot: the 17 minute per film was one sequential
       # stream (each part waits for the previous); the per-bot 20/min bucket is shared by dividing the window cap
-      local ns="${TG_STREAMS:-32}"; [ "$ns" -ge "$nb" ] || ns="$nb"; [ "$ns" -le "$total" ] || ns="$total"
+      local ns="${TG_STREAMS:-$((20 * nb))}"; [ "$ns" -le 100000 ] || ns=100000; [ "$ns" -ge "$nb" ] || ns="$nb"; [ "$ns" -le "$total" ] || ns="$total"
       export TG_WIN_MAX=$(( 18 * nb / ns )); [ "$TG_WIN_MAX" -ge 1 ] || TG_WIN_MAX=1
       for ((b = 0; b < ns; b++)); do
         (
@@ -422,6 +446,19 @@ PY
       fi
       [ -n "$fid" ] || return 1
       printf '%s\n' "mf://$fid" ;;
+    github)
+      # GitHub release asset in a public mirror repo (cred = token, base = owner/repo). One release per work (m-<id>);
+      # release assets have a 2 GiB per-file limit and no total size or bandwidth limit (docs.github.com about-releases).
+      local tag="m-${ID:-x}" bn k out
+      bn="$(basename "$f")"
+      GH_TOKEN="$cred" gh release create "$tag" -R "$base" -t "$tag" -n "mirror copy" >/dev/null 2>&1 || true
+      for k in 1 2 3; do
+        if GH_TOKEN="$cred" gh release upload "$tag" "$f" -R "$base" --clobber >/dev/null 2>&1; then
+          printf '%s\n' "https://github.com/$base/releases/download/$tag/$bn"; return 0
+        fi
+        sleep $((k * 5))
+      done
+      return 1 ;;
     *) echo "unknown provider $prov" >&2; return 1 ;;
   esac
 }
