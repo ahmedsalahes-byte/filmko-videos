@@ -33,13 +33,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+      GH_TOKEN: ${{ github.token }}
       ID: ${{ inputs.id }}
       TITLE_ID: ${{ inputs.title_id }}
       DOC_PATH: ${{ inputs.doc_path }}
       DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
       MIN_COPIES: ${{ inputs.min_copies }}
       REPO: ${{ github.repository }}
+      GH_RD1: ${{ secrets.GH_RD1 }}
+      GH_RD2: ${{ secrets.GH_RD2 }}
+      GH_EXTRA: ${{ secrets.GH_EXTRA }}
+      # الفهرس الثابت واحد للمستخدمين كلهم: النشر من أي حساب تابع لازم يغذّي catadd بتاع المستودع الرئيسي
+      CATADD_REPO: ${{ vars.CATADD_REPO || 'aaaaaaaaaaaaaana-tech/filmko-jobs' }}
       NAME: ${{ inputs.name }}
       MIRROR_REPOS: ${{ secrets.MIRROR_REPOS }}
       EXT_TARGETS: ${{ secrets.EXT_TARGETS }}
