@@ -24,6 +24,24 @@ command -v gh >/dev/null && command -v jq >/dev/null \
 . "$SCRIPT_DIR/pjstatus.sh" 2>/dev/null || true
 pjstatus publish_ext running
 
+# The guard builds a work on whichever fleet account it picks, so $TAG is often NOT on this repo.
+# Find the account that holds it before anything else, and work against that repo from here on.
+if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+  if [ -n "${GH_RD1:-}${GH_RD2:-}${GH_EXTRA:-}" ] && [ -f "$SCRIPT_DIR/accts.sh" ]; then
+    bash "$SCRIPT_DIR/accts.sh" >/dev/null 2>&1 || true
+  fi
+  if [ -s /tmp/accts.txt ]; then
+    while IFS='|' read -r arepo atok; do
+      [ -n "$arepo" ] || continue
+      [ "${arepo,,}" = "${REPO,,}" ] && continue
+      if GH_TOKEN="$atok" gh release view "$TAG" -R "$arepo" >/dev/null 2>&1; then
+        echo "release $TAG lives on $arepo: publishing from there"
+        REPO="$arepo"; GH_TOKEN="$atok"; export GH_TOKEN
+        break
+      fi
+    done < /tmp/accts.txt
+  fi
+fi
 rm -rf work && mkdir work && cd work
 gh release download "$TAG" -R "$REPO" -p "$ID-*.flk" -p "$ID.key" -p "$ID.key2" -p "$ID.mirrors.json" --clobber
 shopt -s nullglob
@@ -171,6 +189,15 @@ fspatch() { # path jsonfields
 if [ -z "${DOC_PATH:-}" ]; then
   DOC_PATH="$(curl -sf -H "Authorization: Bearer $TOKEN" "$FS/pjstatus/$ID" | jq -r '.fields.docPath.stringValue // empty' 2>/dev/null || true)"
 fi
+# حلقة مسلسل: المعرّف نفسه بيقول العنوان والحلقة (akXXXXs01e001) — لو محدش حدد doc_path
+# (fetch بالإيد أو resume) بنستنبطه، وإلا لينكات الحلقة بتتكتب على مستند العمل نفسه وبتضيع من الفهرس
+if [ -z "${DOC_PATH:-}" ] && printf '%s' "$ID" | grep -Eq '^ak[0-9a-f]+s[0-9]+e[0-9]+$'; then
+  _ep_title="$(printf '%s' "$ID" | sed -E 's/^(ak[0-9a-f]+)s[0-9]+e[0-9]+$/\1/')"
+  _ep_part="$(printf '%s' "$ID" | sed -E 's/^ak[0-9a-f]+(s[0-9]+e[0-9]+)$/\1/')"
+  DOC_PATH="titles/$_ep_title/episodes/$_ep_part"
+  TITLE_ID="${TITLE_ID:-$_ep_title}"
+  echo "doc_path derived from the id: $DOC_PATH (an episode never writes on the title doc)"
+fi
 if [ -n "${DOC_PATH:-}" ]; then
   printf '%s' "$DOC_PATH" | grep -Eq '^titles/[a-zA-Z0-9]+/episodes/[a-zA-Z0-9]+$'     || { echo "ABORT: bad doc_path '$DOC_PATH' - GitHub release untouched"; exit 1; }
   TARGET_DOC="$DOC_PATH"
@@ -249,9 +276,18 @@ case "$mask" in *published*) fspatch "$TARGET_DOC?updateMask.fieldPaths=createdA
 # title-level TMDb marker (pg-<titleId>): created only after the title was verified complete straight from the TMDb API
 # (tools/offline_gate.sh), so the gate does not depend on Firestore reads while they answer 429.
 PG_TITLE=""; gh release view "pg-$PARENT_TITLE" -R "aaaaaaaaaaaaaana-tech/filmko-jobs" >/dev/null 2>&1 && PG_TITLE=1 && echo "series TMDb gate already verified from TMDb (pg-$PARENT_TITLE): no Firestore read needed"
-if [ -z "$PG_TITLE" ] && [ -n "${DOC_PATH:-}" ] && command -v node >/dev/null 2>&1 && [ -n "${FIREBASE_SA:-}" ] && [ -n "${SEAL_KEY:-}" ] && ! node "$SCRIPT_DIR"/title_audit.mjs --gate "$PARENT_TITLE" >/tmp/gate.log 2>&1; then
-  node "$SCRIPT_DIR"/backfill_titles.mjs "$PARENT_TITLE" 2>&1 | tail -6 || true
-  if ! node "$SCRIPT_DIR"/title_audit.mjs --gate "$PARENT_TITLE" >/tmp/gate.log 2>&1; then echo "GATE REJECT: series $PARENT_TITLE stays hidden, incomplete TMDb data: $(grep -o 'miss=.*' /tmp/gate.log | head -1)"; DOC_PATH_GATED=1; fi
+if [ -z "$PG_TITLE" ] && [ -n "${DOC_PATH:-}" ] && command -v node >/dev/null 2>&1 && [ -n "${FIREBASE_SA:-}" ] && [ -n "${SEAL_KEY:-}" ]; then
+  # exit 4 = the title doc could not be READ (429/5xx): unknown, not incomplete. A quota outage must never be
+  # reported as a quality rejection - that is what kept every new series out of /cat today (ak54bd51f8d2, akca6a5d3b8f).
+  gc=0; node "$SCRIPT_DIR"/title_audit.mjs --gate "$PARENT_TITLE" >/tmp/gate.log 2>&1 || gc=$?
+  if [ "$gc" = 4 ]; then
+    echo "GATE UNREADABLE: Firestore read for titles/$PARENT_TITLE is $(grep -o 'read=[0-9]*' /tmp/gate.log | head -1) - publishing without the TMDb check; no name is invented (catalog_add lists the title only when its metadata is known)"
+  elif [ "$gc" != 0 ]; then
+    node "$SCRIPT_DIR"/backfill_titles.mjs "$PARENT_TITLE" 2>&1 | tail -6 || true
+    gc=0; node "$SCRIPT_DIR"/title_audit.mjs --gate "$PARENT_TITLE" >/tmp/gate.log 2>&1 || gc=$?
+    if [ "$gc" = 4 ]; then echo "GATE UNREADABLE: Firestore read still $(grep -o 'read=[0-9]*' /tmp/gate.log | head -1) after backfill - publishing without the TMDb check"
+    elif [ "$gc" != 0 ]; then echo "GATE REJECT: series $PARENT_TITLE stays hidden, incomplete TMDb data: $(grep -o 'miss=.*' /tmp/gate.log | head -1)"; DOC_PATH_GATED=1; fi
+  fi
 fi
 if [ -n "${DOC_PATH:-}" ] && [ -z "${DOC_PATH_GATED:-}" ]; then
   fspatch "titles/$PARENT_TITLE?updateMask.fieldPaths=published" '{"fields":{"published":{"booleanValue":true}}}' \
@@ -330,12 +366,16 @@ echo "Firestore updated: $TARGET_DOC vkeys/$ID vmirrors/$ID"
 
 # ---- static catalog feed (no Firestore): hand the finished work to catalog_add.yml ----
 catadd_need=0; catadd_ok=0
-if [ "${DRY_RUN:-1}" != 1 ] && [ -n "${KFIN:-}" ] && { [ -n "${DOC_PATH:-}" ] && [ -z "${DOC_PATH_GATED:-}" ] || case "$mask" in *published*) true;; *) false;; esac; }; then
+# فيلم (مفيش DOC_PATH): المفتاح اتعمل خلاص يبقى العمل جاهز — لازم سجل catadd مهما كان الـmask،
+# وإلا بيتحسب moved من غير ما يدخل الفهرس (حصل مع الجواهرجي وقت نافذة Firestore 429)
+if [ "${DRY_RUN:-1}" != 1 ] && [ -n "${KFIN:-}" ] && { [ -z "${DOC_PATH:-}" ] || { [ -n "${DOC_PATH:-}" ] && [ -z "${DOC_PATH_GATED:-}" ]; } || case "$mask" in *published*) true;; *) false;; esac; }; then
   catadd_need=1
-  jq -n --arg id "$ID" --arg doc "$TARGET_DOC" --arg title "$PARENT_TITLE" --argjson fields "$fields" --slurpfile vm mirrors_merged.json --arg k "$KFIN" --argjson ts "$(date +%s)" \
-    '{id:$id,doc:$doc,title:$title,fields:$fields,vm:$vm[0],k:$k,ts:$ts}' > "catadd-$ID.json" \
-  && { gh release view catadd -R "$REPO" >/dev/null 2>&1 || gh release create catadd -R "$REPO" -t catadd -n "static catalog feed" --prerelease >/dev/null 2>&1 || true; } \
-  && for i in 1 2 3; do gh release upload catadd "catadd-$ID.json" -R "$REPO" --clobber >/dev/null 2>&1 && { catadd_ok=1; echo "catadd-$ID.json uploaded (static catalog feed)"; gh workflow run catalog_add.yml -R "$REPO" >/dev/null 2>&1 || true; break; }; sleep 5; done \
+  catadd_kind="movie"; printf '%s' "$TARGET_DOC" | grep -q '/episodes/' && catadd_kind="series"
+  jq -n --arg id "$ID" --arg doc "$TARGET_DOC" --arg title "$PARENT_TITLE" --argjson fields "$fields" --slurpfile vm mirrors_merged.json --arg k "$KFIN" --argjson ts "$(date +%s)" --arg nm "${NAME:-}" --arg kind "$catadd_kind" \
+    '{id:$id,doc:$doc,title:$title,fields:$fields,vm:$vm[0],k:$k,ts:$ts}
+     + (if $nm != "" then {tseed:{id:$title,type:$kind,section:(if $kind == "series" then "ar_series" else "ar_movie" end),name:$nm,poster:"",year:""}} else {} end)' > "catadd-$ID.json" \
+  && { gh release view catadd -R "$CATADD_REPO" >/dev/null 2>&1 || gh release create catadd -R "$CATADD_REPO" -t catadd -n "static catalog feed" --prerelease >/dev/null 2>&1 || true; } \
+  && for i in 1 2 3; do gh release upload catadd "catadd-$ID.json" -R "$CATADD_REPO" --clobber >/dev/null 2>&1 && { catadd_ok=1; echo "catadd-$ID.json uploaded (static catalog feed -> $CATADD_REPO)"; gh workflow run catalog_add.yml -R "$CATADD_REPO" >/dev/null 2>&1 || true; break; }; sleep 5; done \
   || echo "WARN: catalog feed for $ID not uploaded"
 fi
 # structural guard (Adel 02:35): a work counts as published only when BOTH sides hold it. Firestore was written above; if the static feed upload failed, stop BEFORE moved.txt so the work is retried (redo queue) and never exists on one side only.
