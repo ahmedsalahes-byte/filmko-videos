@@ -246,7 +246,10 @@ fspatch "$TARGET_DOC?$mask" "{\"fields\":$fields}"
 case "$mask" in *published*) fspatch "$TARGET_DOC?updateMask.fieldPaths=createdAt" "{\"fields\":{\"createdAt\":{\"integerValue\":\"$(( $(date +%s) * 1000 + 864000000 ))\"}}}" && echo "createdAt bumped (published first)" || echo "WARN: createdAt bump failed" ;; esac
 
 # series: the first finished episode makes the (hidden) title visible; later episodes just appear under it.
-if [ -n "${DOC_PATH:-}" ] && command -v node >/dev/null 2>&1 && [ -n "${FIREBASE_SA:-}" ] && [ -n "${SEAL_KEY:-}" ] && ! node "$SCRIPT_DIR"/title_audit.mjs --gate "$PARENT_TITLE" >/tmp/gate.log 2>&1; then
+# title-level TMDb marker (pg-<titleId>): created only after the title was verified complete straight from the TMDb API
+# (tools/offline_gate.sh), so the gate does not depend on Firestore reads while they answer 429.
+PG_TITLE=""; gh release view "pg-$PARENT_TITLE" -R "aaaaaaaaaaaaaana-tech/filmko-jobs" >/dev/null 2>&1 && PG_TITLE=1 && echo "series TMDb gate already verified from TMDb (pg-$PARENT_TITLE): no Firestore read needed"
+if [ -z "$PG_TITLE" ] && [ -n "${DOC_PATH:-}" ] && command -v node >/dev/null 2>&1 && [ -n "${FIREBASE_SA:-}" ] && [ -n "${SEAL_KEY:-}" ] && ! node "$SCRIPT_DIR"/title_audit.mjs --gate "$PARENT_TITLE" >/tmp/gate.log 2>&1; then
   node "$SCRIPT_DIR"/backfill_titles.mjs "$PARENT_TITLE" 2>&1 | tail -6 || true
   if ! node "$SCRIPT_DIR"/title_audit.mjs --gate "$PARENT_TITLE" >/tmp/gate.log 2>&1; then echo "GATE REJECT: series $PARENT_TITLE stays hidden, incomplete TMDb data: $(grep -o 'miss=.*' /tmp/gate.log | head -1)"; DOC_PATH_GATED=1; fi
 fi
@@ -290,14 +293,15 @@ if { [ -z "$existing_k" ] || [ "$(printf '%s' "$existing_k" | base64 -d 2>/dev/n
     k_b64="$(printf '%s' "$k2hex" | python3 -c 'import sys,base64; sys.stdout.write(base64.b64encode(bytes.fromhex(sys.stdin.read())).decode())')"
     fspatch "vkeys/$ID?updateMask.fieldPaths=k&updateMask.fieldPaths=at" \
       "{\"fields\":{\"k\":{\"stringValue\":\"$k_b64\"},\"at\":{\"timestampValue\":\"$(date -u +%FT%TZ)\"}}}" && KEY2_OK=1 && echo "vkeys/$ID written from key2 (no secrets/enc read)"
-    unset k_b64 k2hex
+    KFIN="$k_b64"; unset k_b64 k2hex
   fi
 fi
 if [ -n "$KEY2_OK" ]; then :
 elif [ -n "$existing_k" ] && [ "$(printf '%s' "$existing_k" | base64 -d 2>/dev/null | wc -c)" = "32" ]; then
-  echo "vkeys/$ID: existing k valid (32 bytes) - kept"
+  KFIN="$existing_k"; echo "vkeys/$ID: existing k valid (32 bytes) - kept"
 else
-  enc_key_b64="$(curl -sf -H "Authorization: Bearer $TOKEN" "$FS/secrets/enc" | secrets_key "secrets/enc")"
+  enc_key_b64="$(curl -sf -H "Authorization: Bearer $TOKEN" "$FS/secrets/enc" | secrets_key "secrets/enc" || true)"
+  [ -n "$enc_key_b64" ] || { enc_key_b64="${ENC_KEY_B64:-}"; [ -n "$enc_key_b64" ] && echo "secrets/enc read failed (429): using the stored copy of the unwrap key"; }
   [ -n "$enc_key_b64" ] || { echo "ABORT: secrets/enc private key unreadable - GitHub release untouched"; exit 1; }
   printf '%s' "$enc_key_b64" | base64 -d > /tmp/enc_priv.der 2>/dev/null
   openssl pkey -inform DER -in /tmp/enc_priv.der -out /tmp/enc_priv.pem 2>/dev/null
@@ -309,20 +313,33 @@ else
   fi
   shred -u /tmp/enc_priv.der /tmp/enc_priv.pem 2>/dev/null || rm -f /tmp/enc_priv.der /tmp/enc_priv.pem
   [ "$(wc -c < /tmp/raw_key.bin)" = "32" ] || { shred -u /tmp/raw_key.bin 2>/dev/null || rm -f /tmp/raw_key.bin; echo "ABORT: unwrapped key is not 32 bytes - GitHub release untouched"; exit 1; }
-  k_b64="$(base64 -w0 /tmp/raw_key.bin)"
+  k_b64="$(base64 -w0 /tmp/raw_key.bin)"; KFIN="$k_b64"
   shred -u /tmp/raw_key.bin 2>/dev/null || rm -f /tmp/raw_key.bin
-  fspatch "vkeys/$ID?updateMask.fieldPaths=k&updateMask.fieldPaths=at" \
-    "{\"fields\":{\"k\":{\"stringValue\":\"$k_b64\"},\"at\":{\"timestampValue\":\"$(date -u +%FT%TZ)\"}}}"
+  if fspatch "vkeys/$ID?updateMask.fieldPaths=k&updateMask.fieldPaths=at" \
+    "{\"fields\":{\"k\":{\"stringValue\":\"$k_b64\"},\"at\":{\"timestampValue\":\"$(date -u +%FT%TZ)\"}}}"; then WROTE_K=1; fi
   unset k_b64
 fi
 # post-write check: the stored k must decode to exactly 32 bytes
 vcode="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$FS/vkeys/$ID")"
 got_len="$(curl -sf -H "Authorization: Bearer $TOKEN" "$FS/vkeys/$ID" | jq -r '.fields.k.stringValue // empty' | base64 -d 2>/dev/null | wc -c || true)"
-if [ "$vcode" = 429 ] && [ -n "$KEY2_OK" ]; then got_len=32; echo "vkeys read-back skipped (reads 429); write from key2 succeeded"; fi
+if [ "$vcode" = 429 ] && { [ -n "$KEY2_OK" ] || [ -n "${WROTE_K:-}" ]; }; then got_len=32; echo "vkeys read-back skipped (reads 429); the key was unwrapped to 32 bytes and the write succeeded"; fi
 [ "$got_len" = "32" ] || { echo "ABORT: post-write check failed - vkeys/$ID.k does not decode to 32 bytes"; exit 1; }
 echo "vkeys/$ID verified: k decodes to 32 bytes"
 
 echo "Firestore updated: $TARGET_DOC vkeys/$ID vmirrors/$ID"
+
+# ---- static catalog feed (no Firestore): hand the finished work to catalog_add.yml ----
+catadd_need=0; catadd_ok=0
+if [ "${DRY_RUN:-1}" != 1 ] && [ -n "${KFIN:-}" ] && { [ -n "${DOC_PATH:-}" ] && [ -z "${DOC_PATH_GATED:-}" ] || case "$mask" in *published*) true;; *) false;; esac; }; then
+  catadd_need=1
+  jq -n --arg id "$ID" --arg doc "$TARGET_DOC" --arg title "$PARENT_TITLE" --argjson fields "$fields" --slurpfile vm mirrors_merged.json --arg k "$KFIN" --argjson ts "$(date +%s)" \
+    '{id:$id,doc:$doc,title:$title,fields:$fields,vm:$vm[0],k:$k,ts:$ts}' > "catadd-$ID.json" \
+  && { gh release view catadd -R "$REPO" >/dev/null 2>&1 || gh release create catadd -R "$REPO" -t catadd -n "static catalog feed" --prerelease >/dev/null 2>&1 || true; } \
+  && for i in 1 2 3; do gh release upload catadd "catadd-$ID.json" -R "$REPO" --clobber >/dev/null 2>&1 && { catadd_ok=1; echo "catadd-$ID.json uploaded (static catalog feed)"; gh workflow run catalog_add.yml -R "$REPO" >/dev/null 2>&1 || true; break; }; sleep 5; done \
+  || echo "WARN: catalog feed for $ID not uploaded"
+fi
+# structural guard (Adel 02:35): a work counts as published only when BOTH sides hold it. Firestore was written above; if the static feed upload failed, stop BEFORE moved.txt so the work is retried (redo queue) and never exists on one side only.
+if [ "$catadd_need" = 1 ] && [ "$catadd_ok" != 1 ]; then echo "ABORT: static catalog feed for $ID not uploaded - not marking it moved/published; it will be retried"; exit 1; fi
 
 # ---- moved registry: record the id BEFORE anything leaves GitHub ----
 # A release that leaves GitHub with no line in moved.txt is a hole: mirror_sync restores .flk files
